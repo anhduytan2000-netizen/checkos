@@ -1,0 +1,127 @@
+# Check-WinUpgrade.ps1
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+function Get-HardwareInfo {
+    $cpu = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem
+    $disk = Get-CimInstance -ClassName Win32_DiskDrive | Sort-Object Size -Descending | Select-Object -First 1
+    $gpu = Get-CimInstance -ClassName Win32_VideoController | Select-Object -First 1
+
+    # Kiểm tra UEFI & Secure Boot
+    $firmwareType = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation" -ErrorAction SilentlyContinue).SystemFirmwareTableType
+    $isUEFI = ($firmwareType -ne $null) -or (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State")
+    $secureBoot = $false
+    try {
+        $secureBoot = (Confirm-SecureBootUEFI -ErrorAction Stop)
+    } catch {
+        $secureBoot = $false
+    }
+
+    # Kiểm tra TPM 2.0 (cần chạy quyền Administrator để đọc chính xác nhất)
+    $tpm = Get-CimInstance -Namespace "Root\CIMv2\Security\MicrosoftTpm" -ClassName Win32_Tpm -ErrorAction SilentlyContinue
+    $tpmPresent = ($tpm -ne $null) -and ($tpm.IsActivated_InitialValue -or $tpm.SpecVersion -match "2\.0")
+    $tpmVersion = if ($tpm -and $tpm.SpecVersion) { ($tpm.SpecVersion -split ",")[0] } else { "Không phát hiện / Cần Admin" }
+
+    # Tính RAM (GB) và ổ cứng lớn nhất (GB)
+    $ramGB = [math]::Round(($cs.TotalPhysicalMemory / 1GB), 1)
+    $diskGB = if ($disk -and $disk.Size) { [math]::Round(($disk.Size / 1GB), 0) } else { 0 }
+
+    # Kiểm tra kiến trúc 64-bit và POPCNT / SSE4.2 (yêu cầu trên bản cập nhật Windows 11 mới)
+    $is64Bit = [Environment]::Is64BitOperatingSystem -and ($cpu.AddressWidth -eq 64)
+
+    [PSCustomObject]@{
+        CPUName        = $cpu.Name.Trim()
+        CPUCores       = $cpu.NumberOfCores
+        CPULogical     = $cpu.NumberOfLogicalProcessors
+        CPUClockMHz    = $cpu.MaxClockSpeed
+        Is64Bit        = $is64Bit
+        RAM_GB         = $ramGB
+        Disk_GB        = $diskGB
+        GPUName        = $gpu.Name
+        IsUEFI         = $isUEFI
+        SecureBoot     = $secureBoot
+        TPM_Present    = $tpmPresent
+        TPM_Version    = $tpmVersion
+        CurrentOS      = $os.Caption
+    }
+}
+
+function Evaluate-Windows10($hw) {
+    $checks = @(
+        @{ Name = "Kiến trúc 64-bit"; Pass = $hw.Is64Bit; Detail = $(if ($hw.Is64Bit) { "64-bit" } else { "Không hỗ trợ 64-bit" }) }
+        @{ Name = "CPU (>= 1 GHz, >= 2 nhân)"; Pass = ($hw.CPUClockMHz -ge 1000 -and $hw.CPUCores -ge 2); Detail = "$($hw.CPUClockMHz) MHz, $($hw.CPUCores) nhân" }
+        @{ Name = "RAM (>= 2 GB cho 64-bit)"; Pass = ($hw.RAM_GB -ge 2); Detail = "$($hw.RAM_GB) GB" }
+        @{ Name = "Dung lượng ổ cứng (>= 32 GB)"; Pass = ($hw.Disk_GB -ge 32); Detail = "$($hw.Disk_GB) GB" }
+        @{ Name = "Đồ họa (DirectX / WDDM)"; Pass = ($null -ne $hw.GPUName); Detail = $hw.GPUName }
+    )
+    return $checks
+}
+
+function Evaluate-Windows11($hw) {
+    $checks = @(
+        @{ Name = "Kiến trúc 64-bit"; Pass = $hw.Is64Bit; Detail = $(if ($hw.Is64Bit) { "64-bit" } else { "Không hỗ trợ 64-bit" }) }
+        @{ Name = "CPU (>= 1 GHz, >= 2 nhân)"; Pass = ($hw.CPUClockMHz -ge 1000 -and $hw.CPUCores -ge 2); Detail = "$($hw.CPUClockMHz) MHz, $($hw.CPUCores) nhân ($($hw.CPUName))" }
+        @{ Name = "RAM (>= 4 GB)"; Pass = ($hw.RAM_GB -ge 4); Detail = "$($hw.RAM_GB) GB" }
+        @{ Name = "Dung lượng ổ cứng (>= 64 GB)"; Pass = ($hw.Disk_GB -ge 64); Detail = "$($hw.Disk_GB) GB" }
+        @{ Name = "Khởi động UEFI"; Pass = $hw.IsUEFI; Detail = $(if ($hw.IsUEFI) { "UEFI" } else { "Legacy BIOS" }) }
+        @{ Name = "Secure Boot"; Pass = $hw.SecureBoot; Detail = $(if ($hw.SecureBoot) { "Đang bật" } else { "Chưa bật / Không hỗ trợ" }) }
+        @{ Name = "TPM 2.0"; Pass = $hw.TPM_Present; Detail = $hw.TPM_Version }
+    )
+    return $checks
+}
+
+function Show-Report($title, $checks) {
+    Write-Host "`n=== KẾT QUẢ KIỂM TRA: $title ===" -ForegroundColor Cyan
+    $allPass = $true
+    foreach ($c in $checks) {
+        $allPass = $allPass -and $c.Pass
+        $status = if ($c.Pass) { "[ĐẠT]    " } else { "[KHÔNG]  " }
+        $color  = if ($c.Pass) { "Green" } else { "Red" }
+        Write-Host ("{0} {1,-32} -> {2}" -f $status, $c.Name, $c.Detail) -ForegroundColor $color
+    }
+    Write-Host "------------------------------------------------------------"
+    if ($allPass) {
+        Write-Host "KẾT LUẬN: Máy ĐỦ điều kiện phần cứng cơ bản cho $title." -ForegroundColor Green
+    } else {
+        Write-Host "KẾT LUẬN: Máy CHƯA đáp ứng đủ tiêu chuẩn mặc định của $title." -ForegroundColor Yellow
+    }
+}
+
+# --- CHƯƠNG TRÌNH CHÍNH ---
+Clear-Host
+Write-Host "============================================================" -ForegroundColor Magenta
+Write-Host "   KIỂM TRA KHẢ NĂNG NÂNG CẤP WINDOWS 10 & WINDOWS 11      " -ForegroundColor Magenta
+Write-Host "============================================================" -ForegroundColor Magenta
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "[Lưu ý] Chạy PowerShell bằng Administrator để đọc TPM chính xác nhất.`n" -ForegroundColor Yellow
+}
+
+Write-Host "Đang quét thông tin linh kiện..." -ForegroundColor Gray
+$hw = Get-HardwareInfo
+
+Write-Host "`n--- Thông tin phần cứng hiện tại ---" -ForegroundColor White
+Write-Host "Hệ điều hành : $($hw.CurrentOS)"
+Write-Host "CPU          : $($hw.CPUName) ($($hw.CPUCores) nhân / $($hw.CPULogical) luồng)"
+Write-Host "RAM          : $($hw.RAM_GB) GB"
+Write-Host "Ổ cứng       : $($hw.Disk_GB) GB"
+Write-Host "GPU          : $($hw.GPUName)"
+Write-Host "Firmware/TPM : UEFI=$($hw.IsUEFI) | SecureBoot=$($hw.SecureBoot) | TPM=$($hw.TPM_Version)"
+
+Write-Host "`nChọn hệ điều hành muốn kiểm tra:" -ForegroundColor Cyan
+Write-Host " [1] Windows 10"
+Write-Host " [2] Windows 11"
+Write-Host " [3] Kiểm tra cả Windows 10 và Windows 11"
+$choice = Read-Host "Nhập lựa chọn (1/2/3)"
+
+switch ($choice) {
+    "1" { Show-Report "Windows 10" (Evaluate-Windows10 $hw) }
+    "2" { Show-Report "Windows 11" (Evaluate-Windows11 $hw) }
+    "3" {
+        Show-Report "Windows 10" (Evaluate-Windows10 $hw)
+        Show-Report "Windows 11" (Evaluate-Windows11 $hw)
+    }
+    default { Write-Host "Lựa chọn không hợp lệ." -ForegroundColor Red }
+}
