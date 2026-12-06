@@ -8,4 +8,4 @@ Script PowerShell gọn nhẹ giúp quét nhanh cấu hình phần cứng hiện
 2. Dán lệnh sau và nhấn **Enter**:
 
 ```powershell
-irm "[https://raw.githubusercontent.com/anhduytan2000-netizen/checkos/main/code](https://raw.githubusercontent.com/anhduytan2000-netizen/checkos/main/code)" | iex
+irm "https://raw.githubusercontent.com/anhduytan2000-netizen/checkos/main/code" | iex
